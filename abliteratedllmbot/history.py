@@ -1,4 +1,5 @@
-"""Per-chat conversation memory + trimming. Pure logic, no I/O. See SPEC.md §7.
+"""Per-chat conversation memory + trimming, and what each group said. Pure logic, no
+I/O. See SPEC.md §7 and §11.
 
 STATUS: stub (Milestone 2).
 """
@@ -6,7 +7,7 @@ STATUS: stub (Milestone 2).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Literal
+from typing import Dict, List, Literal, Optional, Tuple
 
 from .config import MemoryConfig
 
@@ -34,6 +35,80 @@ class InMemoryStore:
 
     def reset(self, chat_id: int) -> None:
         self._chats.pop(chat_id, None)
+
+
+# --- what a group said (SPEC §11) --------------------------------------------
+
+@dataclass
+class GroupLine:
+    seq: int
+    message_id: Optional[int]
+    text: str  # "Speaker: what they wrote"
+
+
+class GroupLog:
+    """Each group's latest messages, oldest first, for the bot to read before it answers.
+
+    Everyone's messages are recorded, other bots' included; at most ``limit`` per group.
+    A line leaves the log when a turn that read it is stored in history (``consume``),
+    so the history never holds it twice, and a turn that is not stored (superseded,
+    interrupted, a stateless vision turn) leaves it for the next request to read."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self._chats: Dict[int, List[GroupLine]] = {}
+        self._seq = 0
+
+    def record(self, chat_id: int, message_id: Optional[int], text: str) -> None:
+        if self.limit <= 0:
+            return
+        self._seq += 1
+        lines = self._chats.setdefault(chat_id, [])
+        lines.append(GroupLine(self._seq, message_id, text))
+        del lines[: max(0, len(lines) - self.limit)]
+
+    def before(self, chat_id: int, message_id: Optional[int]) -> Tuple[List[str], Optional[int]]:
+        """The lines recorded before ``message_id`` and the seq to consume up to once the
+        turn is stored: the request's own line too, so it is not read again as chatter.
+        A request that is not in the log (reading off, or pushed out) gets every line."""
+        lines = self._chats.get(chat_id, [])
+        for i, line in enumerate(lines):
+            if message_id is not None and line.message_id == message_id:
+                return [x.text for x in lines[:i]], line.seq
+        return [x.text for x in lines], (lines[-1].seq if lines else None)
+
+    def consume(self, chat_id: int, upto_seq: Optional[int]) -> None:
+        if upto_seq is None or chat_id not in self._chats:
+            return
+        self._chats[chat_id] = [x for x in self._chats[chat_id] if x.seq > upto_seq]
+
+    def reset(self, chat_id: int) -> None:
+        self._chats.pop(chat_id, None)
+
+
+def group_turn(
+    earlier: List[str],
+    request: str,
+    *,
+    budget_tokens: int,
+    chars_per_token: float,
+) -> str:
+    """The user turn for a request in a group: what the group said before it, then the
+    request. Earlier lines are kept newest first while they fit ``budget_tokens``; the
+    rest, oldest first, are left out, so what is shown has no gaps."""
+    kept: List[str] = []
+    used = 0
+    for line in reversed(earlier):
+        cost = estimate_tokens(line, chars_per_token)
+        if used + cost > budget_tokens:
+            break
+        kept.append(line)
+        used += cost
+    if not kept:
+        return request
+    kept.reverse()
+    return ("Recent messages in this group:\n" + "\n".join(kept)
+            + "\n\nMessage to you:\n" + request)
 
 
 def estimate_tokens(text: str, chars_per_token: float) -> int:

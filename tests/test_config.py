@@ -46,8 +46,13 @@ def test_groups_defaults_and_blank_prefix_is_rejected():
     assert Settings(groups={"prefix": "  !ai "}).groups.prefix == "!ai"  # trimmed
     with pytest.raises(ValidationError):
         Settings(groups={"prefix": "   "})  # would make every group message a request
+    assert cfg.groups.context_messages == 50
+    assert Settings(groups={"context_messages": 0}).groups.context_messages == 0  # reading off
+    with pytest.raises(ValidationError):
+        Settings(groups={"context_messages": -1})
 
 
 def test_example_config_documents_groups():
     cfg = load_config("config.example.yaml")
     assert cfg.groups.enabled is True and cfg.groups.prefix == "/."
+    assert cfg.groups.context_messages == 50

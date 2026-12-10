@@ -27,10 +27,12 @@ from .errors import BotError
 from .formatting import format_model_expiry, output_summary
 from .history import (
     ContextUsage,
+    GroupLog,
     InMemoryStore,
     Message,
     build_messages,
     estimate_context_usage,
+    group_turn,
 )
 from .ollama_client import OllamaClient
 from .streaming import RenderDriver
@@ -86,6 +88,94 @@ def _reply_anchor(update: Update) -> Optional[int]:
     return update.effective_message.message_id if _in_group(update) else None
 
 
+# --- reading the group (SPEC §11) --------------------------------------------
+
+def _from_bot(update: Update) -> bool:
+    return bool(getattr(update.effective_user, "is_bot", False))
+
+
+def _speaker(update: Update) -> str:
+    """Who wrote the message, as the model reads it. A message sent as a chat (an
+    anonymous admin, a linked channel's post) carries that chat's name; another bot
+    is marked as one."""
+    chat = getattr(update.effective_message, "sender_chat", None)
+    if chat is not None:
+        return getattr(chat, "title", None) or getattr(chat, "username", None) or "a channel"
+    user = update.effective_user
+    if user is None:
+        return "someone"
+    name = getattr(user, "full_name", None) or getattr(user, "username", None) or f"user {user.id}"
+    return f"{name} (bot)" if _from_bot(update) else name
+
+
+# A GIF is also a document, so animation is checked first.
+_MEDIA = (
+    ("animation", "GIF"),
+    ("photo", "photo"),
+    ("video", "video"),
+    ("video_note", "video message"),
+    ("voice", "voice message"),
+    ("audio", "audio"),
+    ("sticker", "sticker"),
+    ("document", "file"),
+)
+
+
+def _content(message, prefix: str) -> str:
+    """A message's text or caption, the prefix dropped, behind a tag for its media.
+    The model never sees a group's media, only that it was sent."""
+    text = (getattr(message, "text", None) or getattr(message, "caption", None) or "").strip()
+    if text.startswith(prefix):
+        text = text[len(prefix):].strip()
+    tag = next((label for attr, label in _MEDIA if getattr(message, attr, None)), None)
+    if tag == "sticker" and getattr(message.sticker, "emoji", None):
+        tag = f"sticker {message.sticker.emoji}"
+    return f"[{tag}] {text}".rstrip() if tag else text
+
+
+def _group_log(context: ContextTypes.DEFAULT_TYPE) -> GroupLog:
+    log = context.bot_data.get("group_log")
+    if log is None:
+        cfg: Settings = context.bot_data["cfg"]
+        log = context.bot_data["group_log"] = GroupLog(cfg.groups.context_messages)
+    return log
+
+
+async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Record every group message, whoever sent it (strangers and other bots too), for
+    the bot to read before it answers. Registered ahead of every other handler and
+    outside access control: reading a message is not answering it. (SPEC §11)"""
+    cfg: Settings = context.bot_data["cfg"]
+    if not cfg.groups.enabled or not _in_group(update):
+        return
+    message = update.effective_message
+    content = _content(message, cfg.groups.prefix)
+    if content:
+        _group_log(context).record(
+            update.effective_chat.id, message.message_id, f"{_speaker(update)}: {content}"
+        )
+
+
+def _group_request(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, text: str
+) -> Tuple[str, Optional[int]]:
+    """A group request as the model reads it: what the group said since the bot last
+    answered there, then who asks and what. Also returns how far into the group's log
+    the turn read, to consume once the turn is stored. Earlier messages get at most half
+    of memory.max_tokens, so the history keeps room in the prompt."""
+    cfg: Settings = context.bot_data["cfg"]
+    earlier, upto = _group_log(context).before(
+        update.effective_chat.id, update.effective_message.message_id
+    )
+    turn = group_turn(
+        earlier,
+        f"{_speaker(update)}: {text}".rstrip(),
+        budget_tokens=cfg.memory.max_tokens // 2,
+        chars_per_token=cfg.memory.chars_per_token,
+    )
+    return turn, upto
+
+
 # --- access control (SPEC §11) ---------------------------------------------
 
 def access_control(cfg: Settings) -> Callable:
@@ -102,6 +192,11 @@ def access_control(cfg: Settings) -> Callable:
             user = update.effective_user
             if not cfg.groups.enabled and _in_group(update):
                 await _answer_query(getattr(update, "callback_query", None))
+                return None
+            if _from_bot(update):
+                # Other bots are context only: never served, and never sent a denial,
+                # which that bot could answer in turn. Their group messages are still
+                # read (on_group_message is outside this gate).
                 return None
             if user and user.id in allowed:
                 return await handler(update, context)
@@ -218,15 +313,24 @@ def _log_groups(app: Application, cfg: Settings) -> None:
         return
     logger.info("Groups: answering messages that start with %r and replies to the bot",
                 cfg.groups.prefix)
+    if cfg.groups.context_messages:
+        # Telegram has no way to read the bot-to-bot setting back, so this cannot be
+        # checked here the way privacy mode is below.
+        logger.info("Groups: reading each group's last %d messages as context (other bots' "
+                    "messages arrive only with Bot-to-Bot Communication Mode on in BotFather)",
+                    cfg.groups.context_messages)
+    else:
+        logger.info("Groups: not reading the group conversation (groups.context_messages: 0)")
     try:
         reads_all = app.bot.can_read_all_group_messages
     except Exception:  # bot not initialised (tests) — nothing to report
         return
     if reads_all is False:
         logger.warning(
-            "Groups: privacy mode is ON, so %r requests in groups will NOT reach the bot "
-            "(replies to its messages still do). BotFather -> /setprivacy -> Disable, then "
-            "remove and re-add the bot to the group; or make the bot a group admin.",
+            "Groups: privacy mode is ON, so %r requests and the rest of the group's "
+            "conversation will NOT reach the bot (replies to its messages still do). "
+            "BotFather -> /setprivacy -> Disable, then remove and re-add the bot to the "
+            "group; or make the bot a group admin.",
             cfg.groups.prefix,
         )
 
@@ -283,15 +387,21 @@ def _dispatch_generation(
     reply_to: Optional[int] = None,
 ) -> None:
     """Cancel-and-supersede: atomically register a new per-chat task BEFORE the first
-    await, then cancel any prior live task for this chat. (SPEC §8 — frozen policy)"""
+    await, then cancel any prior live task for this chat. (SPEC §8 — frozen policy)
+
+    In a group the request is folded into one turn with what the group said before it
+    (SPEC §11), here and not in the task, so no other message can land in between."""
     chat_id = update.effective_chat.id
     registry: dict = context.bot_data["tasks"]
+    read_upto: Optional[int] = None
+    if _in_group(update):
+        user_text, read_upto = _group_request(update, context, user_text)
 
     task = asyncio.create_task(
         _run_generation(
             update, context, chat_id,
             user_text=user_text, images=images, model=model, store_turn=store_turn,
-            reply_to=reply_to,
+            reply_to=reply_to, read_upto=read_upto,
         )
     )
     old = registry.get(chat_id)
@@ -322,6 +432,7 @@ async def _run_generation(
     model: Optional[str],
     store_turn: bool,
     reply_to: Optional[int] = None,
+    read_upto: Optional[int] = None,
 ) -> None:
     cfg = _chat_cfg(context, chat_id)
     client: OllamaClient = context.bot_data["ollama"]
@@ -376,6 +487,9 @@ async def _run_generation(
     if driver is not None and use_history and driver.answer_text:
         store.append(chat_id, Message("user", user_text))
         store.append(chat_id, Message("assistant", driver.answer_text))
+        # The group's messages this turn read are in the history now; a turn that is
+        # not stored leaves them in the log for the next request. (SPEC §11)
+        _group_log(context).consume(chat_id, read_upto)
     if driver is not None and driver.stats:
         context.bot_data.setdefault("_last_stats", {})[chat_id] = {
             "stats": driver.stats,
@@ -485,12 +599,16 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"In groups I answer only a message that starts with {cfg.groups.prefix} "
             f"(e.g. {cfg.groups.prefix} what is X) or a reply to one of my messages.",
         ]
+        if cfg.groups.context_messages:
+            lines.append("I read the rest of the group's conversation too, so you can "
+                         "ask me about it.")
     await update.effective_message.reply_text("\n".join(lines))
 
 
 async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     store: InMemoryStore = context.bot_data["history"]
     store.reset(update.effective_chat.id)
+    _group_log(context).reset(update.effective_chat.id)  # what the group said, too
     await update.effective_message.reply_text("🧹 Memory cleared for this chat.")
 
 
@@ -912,8 +1030,18 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 def register_handlers(app: Application, cfg: Settings) -> None:
     """Register /start /help /reset /interrupt /prompt /think (+ optional /stats, /model,
     model-admin), the /model keyboard callbacks, text, photo and error handlers — each
-    wrapped by access_control(cfg). (SPEC §11)"""
+    wrapped by access_control(cfg) — and, ahead of them all, the group reader, which is
+    not. (SPEC §11)"""
     guard = access_control(cfg)
+    # Handler group -1 runs before group 0 for the same update, so a request is already
+    # in the group's log when on_text/on_photo look for what came before it.
+    app.add_handler(
+        MessageHandler(
+            filters.ChatType.GROUPS & ~filters.COMMAND & ~filters.StatusUpdate.ALL,
+            on_group_message,
+        ),
+        group=-1,
+    )
     app.add_handler(CommandHandler("start", guard(cmd_start)))
     app.add_handler(CommandHandler("help", guard(cmd_help)))
     app.add_handler(CommandHandler("reset", guard(cmd_reset)))
@@ -958,6 +1086,7 @@ def build_application(cfg: Settings) -> Application:
     app = builder.post_init(on_startup).post_shutdown(on_shutdown).build()
     app.bot_data["cfg"] = cfg
     app.bot_data["history"] = InMemoryStore()
+    app.bot_data["group_log"] = GroupLog(cfg.groups.context_messages)
     app.bot_data["tasks"] = {}
     app.bot_data["drivers"] = {}
     register_handlers(app, cfg)

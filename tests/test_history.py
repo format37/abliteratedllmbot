@@ -9,11 +9,13 @@ from abliteratedllmbot.config import MemoryConfig
 from abliteratedllmbot.history import (
     ContextUsage,
     estimate_context_usage,
+    GroupLog,
     InMemoryStore,
     Message,
     build_messages,
     calibrate_chars_per_token,
     estimate_tokens,
+    group_turn,
     trim_history,
 )
 
@@ -259,3 +261,68 @@ def test_empty_system_prompt_and_no_history_is_zero():
     mem = MemoryConfig(enabled=True, chars_per_token=2.5)
     u = estimate_context_usage("", [], mem, limit=8192)
     assert u.used == 0 and u.percent == 0.0
+
+
+# --- GroupLog + group_turn (SPEC §11) -----------------------------------------
+
+def test_group_log_keeps_the_latest_lines_per_chat():
+    log = GroupLog(limit=2)
+    for i in range(3):
+        log.record(1, i, f"A: m{i}")
+    log.record(2, 9, "B: other chat")
+    assert log.before(1, None) == (["A: m1", "A: m2"], 3)  # m0 pushed out
+    assert log.before(2, None)[0] == ["B: other chat"]
+
+
+def test_group_log_with_limit_zero_records_nothing():
+    log = GroupLog(limit=0)
+    log.record(1, 1, "A: hi")
+    assert log.before(1, 1) == ([], None)
+
+
+def test_before_stops_at_the_request_and_consume_takes_it_too():
+    log = GroupLog(limit=10)
+    log.record(1, 10, "A: hi")
+    log.record(1, 11, "Bot (bot): hello")
+    log.record(1, 12, "Owner: what did they say?")   # the request
+    log.record(1, 13, "A: later")                    # arrived while answering
+    earlier, upto = log.before(1, 12)
+    assert earlier == ["A: hi", "Bot (bot): hello"]
+    log.consume(1, upto)
+    assert log.before(1, None)[0] == ["A: later"]   # read once, and never again
+
+
+def test_a_request_missing_from_the_log_reads_every_line():
+    log = GroupLog(limit=10)
+    log.record(1, 10, "A: hi")
+    earlier, upto = log.before(1, 99)
+    assert earlier == ["A: hi"] and upto is not None
+    log.consume(1, upto)
+    assert log.before(1, None) == ([], None)
+
+
+def test_reset_forgets_one_chat_only():
+    log = GroupLog(limit=10)
+    log.record(1, 1, "A: x")
+    log.record(2, 2, "B: y")
+    log.reset(1)
+    assert log.before(1, None)[0] == [] and log.before(2, None)[0] == ["B: y"]
+
+
+def test_group_turn_without_earlier_lines_is_the_request_alone():
+    assert group_turn([], "Owner: hi", budget_tokens=100, chars_per_token=2.5) == "Owner: hi"
+
+
+def test_group_turn_shows_the_group_then_the_request():
+    turn = group_turn(["A: hi", "Bot (bot): hello"], "Owner: what?",
+                      budget_tokens=1000, chars_per_token=2.5)
+    assert turn == ("Recent messages in this group:\nA: hi\nBot (bot): hello"
+                    "\n\nMessage to you:\nOwner: what?")
+
+
+def test_group_turn_drops_the_oldest_lines_first_without_gaps():
+    lines = ["A: " + "x" * 100, "B: short", "C: " + "y" * 100, "D: last"]
+    budget = estimate_tokens("D: last", 2.5) + estimate_tokens(lines[2], 2.5)
+    turn = group_turn(lines, "Owner: q", budget_tokens=budget, chars_per_token=2.5)
+    assert "D: last" in turn and "C: " in turn
+    assert "B: short" not in turn and "A: " not in turn  # B fits alone, but is older than C

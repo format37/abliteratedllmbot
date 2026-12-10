@@ -113,10 +113,16 @@ groups:
   # In a group the bot answers ONLY a message that starts with `prefix` ("/. what is X")
   # or a reply to one of its own messages — and only from allowed_user_ids (strangers
   # are ignored silently in groups). The answer replies to its request.
-  # Telegram privacy mode (BotFather default) hides "/." messages from the bot:
-  # BotFather -> /setprivacy -> Disable, then re-add the bot to the group (or make it admin).
+  # It READS everything else (other members, and other bots) and the model sees the
+  # messages since its last answer there, so you can ask about the conversation.
+  # Other bots are context only: never answered, whatever they write.
+  # Telegram privacy mode (BotFather default) hides "/." messages and the conversation
+  # from the bot: BotFather -> /setprivacy -> Disable, then re-add the bot to the group
+  # (or make it admin). Other bots' messages also need BotFather's Bot-to-Bot
+  # Communication Mode on for this bot.
   enabled: true                # false -> ignore groups entirely
   prefix: "/."
+  context_messages: 50         # latest messages kept per group to read; 0 -> read none
 
 logging:
   level: INFO

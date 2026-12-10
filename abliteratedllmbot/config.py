@@ -138,9 +138,13 @@ class CommandsConfig(BaseModel):
 
 class GroupsConfig(BaseModel):
     """Groups/supergroups: the bot answers only messages addressed to it — ones that
-    start with ``prefix`` or reply to one of its own messages. (SPEC §11)"""
+    start with ``prefix`` or reply to one of its own messages — but reads the whole
+    conversation, other bots included, as context for its answers. (SPEC §11)"""
     enabled: bool = True                     # false -> ignore groups entirely
     prefix: str = "/."                       # "/. what is X" asks the bot in a group
+    # How many of a group's latest messages the bot keeps to read before it answers;
+    # 0 -> it reads only the request. Per group, in memory.
+    context_messages: int = Field(default=50, ge=0)
 
     @field_validator("prefix")
     @classmethod

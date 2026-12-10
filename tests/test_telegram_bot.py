@@ -48,12 +48,16 @@ class FakeSentMessage:
 
 
 class FakeTgMessage:
-    def __init__(self, text=None, caption=None, photo=None, message_id=None, reply_to_message=None):
+    def __init__(self, text=None, caption=None, photo=None, message_id=None, reply_to_message=None,
+                 sender_chat=None, **media):
         self.text = text
         self.caption = caption
         self.photo = photo or []
         self.message_id = message_id
         self.reply_to_message = reply_to_message
+        self.sender_chat = sender_chat
+        for kind, value in media.items():  # sticker=..., document=..., voice=...
+            setattr(self, kind, value)
         self.replies: list = []
         self.sent: list = []
 
@@ -65,11 +69,18 @@ class FakeTgMessage:
 
 
 def make_update(user_id=OWNER, chat_id=5, text=None, caption=None, photo=None,
-                chat_type="private", message_id=None, reply_to_message=None):
+                chat_type="private", message_id=None, reply_to_message=None,
+                name=None, is_bot=False, sender_chat=None, **media):
     msg = FakeTgMessage(text=text, caption=caption, photo=photo,
-                        message_id=message_id, reply_to_message=reply_to_message)
+                        message_id=message_id, reply_to_message=reply_to_message,
+                        sender_chat=sender_chat, **media)
+    user = None
+    if user_id is not None:
+        user = SimpleNamespace(id=user_id, is_bot=is_bot)
+        if name is not None:
+            user.full_name = name
     return SimpleNamespace(
-        effective_user=SimpleNamespace(id=user_id) if user_id is not None else None,
+        effective_user=user,
         effective_chat=SimpleNamespace(id=chat_id, type=chat_type),
         effective_message=msg,
     )
@@ -1218,10 +1229,10 @@ STRANGER = 999
 
 
 def group_update(text=None, *, user_id=OWNER, caption=None, photo=None, message_id=77,
-                 reply_to_message=None, chat_type="supergroup"):
+                 reply_to_message=None, chat_type="supergroup", name="Owner", **kw):
     return make_update(user_id=user_id, chat_id=GROUP, text=text, caption=caption,
                        photo=photo, chat_type=chat_type, message_id=message_id,
-                       reply_to_message=reply_to_message)
+                       reply_to_message=reply_to_message, name=name, **kw)
 
 
 def from_user(uid, **extra):
@@ -1290,7 +1301,8 @@ async def test_prefixed_group_request_is_answered_as_a_reply(make_bot, make_cfg)
     ctx = make_context(bot, make_cfg(), ollama=fo)
     await tb.on_text(group_update("/. what is X", message_id=77), ctx)
     await _settle()
-    assert fo.calls[0]["messages"][-1]["content"] == "what is X"  # prefix stripped
+    # prefix stripped; in a group the model is told who asks
+    assert fo.calls[0]["messages"][-1]["content"] == "Owner: what is X"
     first = bot.calls_of("send")[0]
     assert first["chat_id"] == GROUP and first["reply_parameters"].message_id == 77
 
@@ -1307,7 +1319,7 @@ async def test_reply_to_the_bot_continues_the_group_conversation(make_bot, make_
     await _settle()
     assert len(fo.calls) == 2
     contents = [m["content"] for m in fo.calls[1]["messages"]]
-    assert "first" in contents and contents[-1] == "second"  # group memory carried over
+    assert "Owner: first" in contents and contents[-1] == "Owner: second"  # memory carried
 
 
 async def test_private_chat_answers_without_reply_threading(make_bot, make_cfg):
@@ -1362,7 +1374,7 @@ async def test_prefixed_group_photo_notes_and_answers_the_caption(make_bot, make
     await tb.on_photo(u, ctx)
     await _settle()
     assert u.effective_message.replies == [cfg.images.note]
-    assert fo.calls[0]["messages"][-1]["content"] == "what breed?"
+    assert fo.calls[0]["messages"][-1]["content"] == "Owner: what breed?"
     assert bot.calls_of("send")[0]["reply_parameters"].message_id == 88
 
 
@@ -1400,3 +1412,160 @@ async def test_groups_disabled_silences_even_the_owners_commands(make_cfg):
     assert hit["n"] == 0
     await handler(make_update(text="/reset"), make_context(None, cfg))
     assert hit["n"] == 1  # private chat unaffected
+
+
+# --- reading the group (SPEC §11): everyone is read, bots are never answered ----
+
+HELPER_BOT = 4242
+
+
+async def _say(ctx, update):
+    """What PTB does with a group message: the reader (handler group -1, unguarded),
+    then the guarded text handler (group 0)."""
+    await tb.on_group_message(update, ctx)
+    await tb.access_control(ctx.bot_data["cfg"])(tb.on_text)(update, ctx)
+    await _settle()
+
+
+def _log_lines(ctx, chat_id=GROUP):
+    return tb._group_log(ctx).before(chat_id, None)[0]
+
+
+async def test_the_reader_records_everyone_in_the_group(make_cfg):
+    ctx = make_context(None, make_cfg())
+    await tb.on_group_message(group_update("hi all", user_id=STRANGER, name="Ann", message_id=1), ctx)
+    await tb.on_group_message(group_update("v2.3 is out", user_id=HELPER_BOT, name="Release",
+                                           is_bot=True, message_id=2), ctx)
+    await tb.on_group_message(group_update("/. ask", message_id=3), ctx)          # prefix dropped
+    await tb.on_group_message(group_update("pinned", message_id=4,
+                                           sender_chat=SimpleNamespace(title="News")), ctx)
+    await tb.on_group_message(group_update(caption="look", photo=[SimpleNamespace()],
+                                           message_id=5, name="Ann"), ctx)
+    await tb.on_group_message(group_update(message_id=6, name="Ann",
+                                           sticker=SimpleNamespace(emoji="👍")), ctx)
+    await tb.on_group_message(group_update(message_id=7, name=None), ctx)          # nothing to read
+    assert _log_lines(ctx) == [
+        "Ann: hi all",
+        "Release (bot): v2.3 is out",
+        "Owner: ask",
+        "News: pinned",
+        "Ann: [photo] look",
+        "Ann: [sticker 👍]",
+    ]
+
+
+async def test_the_reader_skips_private_chats_and_disabled_groups(make_cfg):
+    ctx = make_context(None, make_cfg())
+    await tb.on_group_message(make_update(text="private", chat_id=5), ctx)
+    assert _log_lines(ctx, chat_id=5) == []
+    off = make_context(None, make_cfg(groups={"enabled": False}))
+    await tb.on_group_message(group_update("hi"), off)
+    assert _log_lines(off) == []
+
+
+async def test_a_bot_is_never_answered_even_when_it_asks(make_bot, make_cfg):
+    bot = make_bot()
+    fo = FakeOllama()
+    ctx = make_context(bot, make_cfg(), ollama=fo)
+    await _say(ctx, group_update("/. answer me", user_id=HELPER_BOT, is_bot=True, message_id=1))
+    await _say(ctx, group_update("and you?", user_id=HELPER_BOT, is_bot=True, message_id=2,
+                                 reply_to_message=from_user(bot.id)))
+    assert fo.calls == [] and bot.calls == []
+    assert len(_log_lines(ctx)) == 2  # read all the same
+
+
+async def test_a_bot_listed_as_allowed_is_still_not_served(make_cfg):
+    cfg = make_cfg(telegram={"allowed_user_ids": [OWNER, HELPER_BOT]})
+
+    @tb.access_control(cfg)
+    async def handler(update, context):
+        raise AssertionError("a bot must never reach a handler")
+
+    await handler(group_update("/reset", user_id=HELPER_BOT, is_bot=True), make_context(None, cfg))
+
+
+async def test_a_bot_in_private_gets_no_denial_to_answer(make_cfg):
+    cfg = make_cfg(access={"on_denied": "reply_always"})
+
+    @tb.access_control(cfg)
+    async def handler(update, context):
+        raise AssertionError
+
+    u = make_update(user_id=HELPER_BOT, is_bot=True, text="hi")
+    await handler(u, make_context(None, cfg))
+    assert u.effective_message.replies == []
+
+
+async def test_a_request_reads_what_the_group_said_before_it(make_bot, make_cfg):
+    bot = make_bot()
+    fo = FakeOllama(_answer_stream(), _answer_stream())
+    ctx = make_context(bot, make_cfg(), ollama=fo)
+    await _say(ctx, group_update("did the release ship?", user_id=STRANGER, name="Ann", message_id=1))
+    await _say(ctx, group_update("v2.3 is out", user_id=HELPER_BOT, name="Release", is_bot=True,
+                                 message_id=2))
+    await _say(ctx, group_update("/. what did they say?", message_id=3))
+    assert fo.calls[0]["messages"][-1]["content"] == (
+        "Recent messages in this group:\n"
+        "Ann: did the release ship?\n"
+        "Release (bot): v2.3 is out\n"
+        "\n"
+        "Message to you:\n"
+        "Owner: what did they say?"
+    )
+    # Read once: the next request does not repeat them, they live in the history now.
+    await _say(ctx, group_update("/. and now?", message_id=4))
+    msgs = fo.calls[1]["messages"]
+    assert msgs[-1]["content"] == "Owner: and now?"
+    assert any("Release (bot): v2.3 is out" in m["content"] for m in msgs[:-1])
+    assert _log_lines(ctx) == []
+
+
+async def test_a_turn_that_is_not_stored_leaves_the_group_for_the_next_one(make_bot, make_cfg):
+    async def boom_gen():
+        raise OllamaUnavailableError("Ollama is down")
+        yield  # pragma: no cover
+
+    bot = make_bot()
+    fo = FakeOllama(boom_gen(), _answer_stream())
+    ctx = make_context(bot, make_cfg(), ollama=fo)
+    await _say(ctx, group_update("hello", user_id=STRANGER, name="Ann", message_id=1))
+    await _say(ctx, group_update("/. first try", message_id=2))       # fails, nothing stored
+    await _say(ctx, group_update("/. second try", message_id=3))
+    last = fo.calls[1]["messages"][-1]["content"]
+    assert "Ann: hello" in last and "Owner: first try" in last       # the lost request is context
+    assert last.endswith("Message to you:\nOwner: second try")
+
+
+async def test_reading_off_still_says_who_asks(make_bot, make_cfg):
+    fo = FakeOllama(_answer_stream())
+    ctx = make_context(make_bot(), make_cfg(groups={"context_messages": 0}), ollama=fo)
+    await _say(ctx, group_update("chatter", user_id=STRANGER, name="Ann", message_id=1))
+    await _say(ctx, group_update("/. q", message_id=2))
+    assert fo.calls[0]["messages"][-1]["content"] == "Owner: q"
+
+
+async def test_reset_forgets_what_the_group_said(make_cfg):
+    ctx = make_context(None, make_cfg())
+    await tb.on_group_message(group_update("hi", user_id=STRANGER, name="Ann"), ctx)
+    await tb.cmd_reset(group_update("/reset"), ctx)
+    assert _log_lines(ctx) == []
+
+
+async def test_help_says_the_group_is_read(make_cfg):
+    on = make_update(text="/help")
+    await tb.cmd_help(on, make_context(None, make_cfg()))
+    assert "conversation" in on.effective_message.replies[0]
+    off = make_update(text="/help")
+    await tb.cmd_help(off, make_context(None, make_cfg(groups={"context_messages": 0})))
+    assert "conversation" not in off.effective_message.replies[0]
+
+
+def test_the_reader_runs_first_and_unguarded(monkeypatch):
+    import os
+    os.environ["TELEGRAM_BOT_TOKEN"] = "1:FAKE"
+    from abliteratedllmbot.config import Settings
+
+    app = tb.build_application(Settings())
+    assert min(app.handlers) == -1
+    assert [h.callback for h in app.handlers[-1]] == [tb.on_group_message]
+    assert tb.allowed_updates(app)[0] == "message"

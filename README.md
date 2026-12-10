@@ -22,7 +22,8 @@ rich Markdown (the [pantherabot](https://github.com/format37/pantherabot) way).
   API server, degrading to MarkdownV2 → `.txt` → plain.
 - **Images** — text-only models reply with a note (optional vision-model fallback).
 - **Group chats** — answers only when asked: a message starting with `/.`, or a
-  reply to one of the bot's messages; the answer replies to the request.
+  reply to one of the bot's messages; the answer replies to the request. It reads
+  the rest of the conversation, other bots included, as context.
 - **Uncensored-model hardening** — strips leaked chat-template tokens
   (`<|im_start|>`, `<|endoftext|>`, …) that this class of GGUF emits.
 
@@ -174,8 +175,15 @@ Add the bot to a group and it stays quiet. It answers only:
   stripped before the model sees it), or
 - a **reply to one of its own messages**, which continues the conversation.
 
-Everything else in the group is ignored, and only `telegram.allowed_user_ids` can
-ask. Other members get no reply and no "not authorized" notice. Each answer
+Only `telegram.allowed_user_ids` can ask. Other members get no reply and no "not
+authorized" notice.
+
+It **reads** the rest of the group, though: other members' messages and other
+bots' too. When you ask, the model sees what was said since its last answer in that
+group (the latest `groups.context_messages`, 50 by default), with each sender's
+name, so you can ask "what did they decide?". Media shows up as a tag such as
+`[photo]`; the model never sees the file itself. Other bots are context only: the
+bot never answers a bot, even one that uses `/.` or replies to it. Each answer
 replies to the message that asked for it. The group has its own memory, separate
 from your private chat. Commands such as `/reset` and `/interrupt` work there too,
 for allowed users. In private chat nothing changes: every message is answered, and
@@ -189,7 +197,13 @@ Send [@BotFather](https://t.me/BotFather) `/setprivacy`, pick the bot, choose
 change only applies when it joins. Making the bot a group admin works too. If
 privacy mode is still on, the bot logs a warning at startup.
 
-Settings live under `groups:` (`enabled`, `prefix`) in `config.yaml`.
+**To read other bots, turn on Bot-to-Bot Communication Mode** for this bot in
+@BotFather as well. Telegram never delivers bots' messages to a bot without it.
+It is a separate switch from Secretary Mode (Telegram Business), and Telegram has
+no API that reports it, so the bot cannot check it for you.
+
+Settings live under `groups:` (`enabled`, `prefix`, `context_messages`) in
+`config.yaml`.
 
 ## Configuration
 
