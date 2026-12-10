@@ -277,11 +277,18 @@ async def _safe_delete(bot, chat_id: int, message_id: int) -> None:
         logger.debug("scratch delete failed (%s): %s", message_id, exc)
 
 
-async def _send_txt(bot, chat_id: int, full_text: str) -> None:
+async def _send_txt(bot, chat_id: int, full_text: str, reply_to: Optional[int] = None) -> None:
     buffer = BytesIO(full_text.encode("utf-8"))
     buffer.name = "response.txt"
     buffer.seek(0)
-    await bot.send_document(chat_id=chat_id, document=buffer, filename="response.txt")
+    extra: dict = {}
+    if reply_to is not None:
+        from telegram import ReplyParameters
+
+        extra["reply_parameters"] = ReplyParameters(
+            message_id=reply_to, allow_sending_without_reply=True
+        )
+    await bot.send_document(chat_id=chat_id, document=buffer, filename="response.txt", **extra)
 
 
 _REASONING_HEADER = "💭 Reasoning"
@@ -370,6 +377,7 @@ async def finalize(
     full_text: str,
     scratch_message_ids: List[int],
     reasoning: str = "",
+    reply_to: Optional[int] = None,
 ) -> None:
     """Apply cfg.formatting.finalize_mode to the completed answer, optionally with the
     model's reasoning as a collapsed (tap-to-expand) block above it. (SPEC §8, §10)
@@ -379,7 +387,10 @@ async def finalize(
     on success it deletes the scratch messages
     so the answer re-appears richly formatted; otherwise it degrades gracefully
     (>txt_fallback_over -> .txt document, else markdown_v2 in place). Reasoning
-    collapse needs markup, so 'plain' and the .txt fallback show the answer only."""
+    collapse needs markup, so 'plain' and the .txt fallback show the answer only.
+
+    ``reply_to`` (a group request, SPEC §11): the paths that send a NEW message and
+    delete the streamed one quote it again; edits in place keep the reply they had."""
     fmt = cfg.formatting
     mode = fmt.finalize_mode
     reasoning = (reasoning or "").strip()
@@ -410,14 +421,14 @@ async def finalize(
             return
 
         # Edit refused (e.g. the message is too old to edit) -> the original path.
-        if await send_rich_message(cfg, chat_id, rich_md):
+        if await send_rich_message(cfg, chat_id, rich_md, reply_to=reply_to):
             for mid in scratch_message_ids:
                 await _safe_delete(bot, chat_id, mid)
             return
 
     # rich not attempted / failed / too big -> degrade
     if len(full_text) > fmt.txt_fallback_over:
-        await _send_txt(bot, chat_id, full_text)
+        await _send_txt(bot, chat_id, full_text, reply_to=reply_to)
         for mid in scratch_message_ids:
             await _safe_delete(bot, chat_id, mid)
         return

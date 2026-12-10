@@ -291,7 +291,7 @@ async def test_heartbeat_flushes_during_stream_pause(make_bot, make_cfg):
 async def test_finalize_called_once_on_success(make_bot, make_cfg, monkeypatch):
     calls: list = []
 
-    async def spy(bot, cfg, chat_id, full_text, ids, reasoning=""):
+    async def spy(bot, cfg, chat_id, full_text, ids, reasoning="", reply_to=None):
         calls.append((full_text, ids))
 
     monkeypatch.setattr(streaming.formatting, "finalize", spy)
@@ -302,6 +302,51 @@ async def test_finalize_called_once_on_success(make_bot, make_cfg, monkeypatch):
         Delta("done", done_reason="stop"),
     )
     assert len(calls) == 1 and calls[0][0] == "the answer"
+
+
+# --- reply threading (group requests, SPEC §11) ------------------------------
+
+def _replied_to(call: dict):
+    rp = call.get("reply_parameters")
+    return None if rp is None else rp.message_id
+
+
+async def test_reply_to_quotes_the_request_on_the_opening_message_only(make_bot, make_cfg):
+    bot = make_bot()
+    cfg = make_cfg(streaming={"rollover_chars": 20, "min_edit_interval": 0.0})
+    driver = RenderDriver(bot, chat_id=42, cfg=cfg, reply_to=777)
+    await driver.run(_stream(Delta("content", text="word " * 12), Delta("done", done_reason="stop")))
+    sends = bot.calls_of("send")
+    assert len(sends) >= 2  # rolled over
+    assert _replied_to(sends[0]) == 777
+    assert sends[0]["reply_parameters"].allow_sending_without_reply is True
+    assert all("reply_parameters" not in s for s in sends[1:])  # continuations follow it
+
+
+async def test_reply_to_also_threads_an_error_or_empty_note(make_bot, make_cfg):
+    for deltas in ([Delta("error", error="x")], [Delta("done", done_reason="stop")]):
+        bot = make_bot()
+        driver = RenderDriver(bot, chat_id=42, cfg=make_cfg(), reply_to=5)
+        await driver.run(_stream(*deltas))
+        assert _replied_to(bot.calls_of("send")[0]) == 5
+
+
+async def test_reply_to_reaches_finalize(make_bot, make_cfg, monkeypatch):
+    seen: list = []
+
+    async def spy(bot, cfg, chat_id, full_text, ids, reasoning="", reply_to=None):
+        seen.append(reply_to)
+
+    monkeypatch.setattr(streaming.formatting, "finalize", spy)
+    driver = RenderDriver(make_bot(), chat_id=42, cfg=make_cfg(), reply_to=9)
+    await driver.run(_stream(Delta("content", text="a"), Delta("done", done_reason="stop")))
+    assert seen == [9]
+
+
+async def test_no_reply_to_sends_plain_messages(make_bot, make_cfg):
+    bot = make_bot()
+    await _run(bot, make_cfg(), Delta("content", text="hi"), Delta("done", done_reason="stop"))
+    assert "reply_parameters" not in bot.calls_of("send")[0]
 
 
 @pytest.mark.parametrize(

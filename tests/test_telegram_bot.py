@@ -48,10 +48,12 @@ class FakeSentMessage:
 
 
 class FakeTgMessage:
-    def __init__(self, text=None, caption=None, photo=None):
+    def __init__(self, text=None, caption=None, photo=None, message_id=None, reply_to_message=None):
         self.text = text
         self.caption = caption
         self.photo = photo or []
+        self.message_id = message_id
+        self.reply_to_message = reply_to_message
         self.replies: list = []
         self.sent: list = []
 
@@ -62,11 +64,13 @@ class FakeTgMessage:
         return sent
 
 
-def make_update(user_id=OWNER, chat_id=5, text=None, caption=None, photo=None):
-    msg = FakeTgMessage(text=text, caption=caption, photo=photo)
+def make_update(user_id=OWNER, chat_id=5, text=None, caption=None, photo=None,
+                chat_type="private", message_id=None, reply_to_message=None):
+    msg = FakeTgMessage(text=text, caption=caption, photo=photo,
+                        message_id=message_id, reply_to_message=reply_to_message)
     return SimpleNamespace(
         effective_user=SimpleNamespace(id=user_id) if user_id is not None else None,
-        effective_chat=SimpleNamespace(id=chat_id),
+        effective_chat=SimpleNamespace(id=chat_id, type=chat_type),
         effective_message=msg,
     )
 
@@ -1205,3 +1209,194 @@ async def test_stats_estimate_counts_the_chat_prompt(make_cfg):
     default_u = make_update(chat_id=6)
     await tb.cmd_stats(default_u, ctx)
     assert u.effective_message.replies[0] != default_u.effective_message.replies[0]
+
+
+# --- group chats (SPEC §11): only "/."-prefixed requests and replies to the bot ----
+
+GROUP = -100123
+STRANGER = 999
+
+
+def group_update(text=None, *, user_id=OWNER, caption=None, photo=None, message_id=77,
+                 reply_to_message=None, chat_type="supergroup"):
+    return make_update(user_id=user_id, chat_id=GROUP, text=text, caption=caption,
+                       photo=photo, chat_type=chat_type, message_id=message_id,
+                       reply_to_message=reply_to_message)
+
+
+def from_user(uid, **extra):
+    """A message (the one being replied to) authored by `uid`."""
+    return SimpleNamespace(from_user=SimpleNamespace(id=uid), **extra)
+
+
+def _answer_stream():
+    return _astream(Delta("content", text="answer"), Delta("done", done_reason="stop"))
+
+
+async def test_request_text_private_takes_everything_and_drops_the_prefix(make_bot, make_cfg):
+    ctx = make_context(make_bot(), make_cfg())
+    assert tb.request_text(make_update(text="hi"), ctx, "  hi ") == "hi"
+    assert tb.request_text(make_update(text="/. hi"), ctx, "/. hi") == "hi"
+
+
+async def test_request_text_group_needs_the_prefix_or_a_reply_to_the_bot(make_bot, make_cfg):
+    bot = make_bot()
+    ctx = make_context(bot, make_cfg())
+    rt = tb.request_text
+    assert rt(group_update("hello all"), ctx, "hello all") is None           # group chatter
+    assert rt(group_update("/. what is X"), ctx, "/. what is X") == "what is X"
+    assert rt(group_update("/.what is X"), ctx, "/.what is X") == "what is X"  # no space needed
+    assert rt(group_update("/."), ctx, "/.") == ""                           # nothing to ask
+    to_bot = group_update("and why?", reply_to_message=from_user(bot.id))
+    assert rt(to_bot, ctx, "and why?") == "and why?"
+    to_human = group_update("and why?", reply_to_message=from_user(12345))
+    assert rt(to_human, ctx, "and why?") is None
+    assert rt(group_update("x", chat_type="group"), ctx, "/. x") == "x"     # basic groups too
+
+
+async def test_request_text_ignores_a_forum_topics_implicit_reply(make_bot, make_cfg):
+    # In a forum topic every message "replies" to the topic's opening service message;
+    # if the bot opened the topic, that must not turn all topic chatter into requests.
+    bot = make_bot()
+    ctx = make_context(bot, make_cfg())
+    opener = from_user(bot.id, forum_topic_created=SimpleNamespace(name="t"))
+    assert tb.request_text(group_update("chat", reply_to_message=opener), ctx, "chat") is None
+
+
+async def test_groups_disabled_ignores_even_the_prefix(make_bot, make_cfg):
+    ctx = make_context(make_bot(), make_cfg(groups={"enabled": False}))
+    assert tb.request_text(group_update("/. hi"), ctx, "/. hi") is None
+    assert tb.request_text(make_update(text="hi"), ctx, "hi") == "hi"  # private unaffected
+
+
+async def test_custom_prefix(make_bot, make_cfg):
+    ctx = make_context(make_bot(), make_cfg(groups={"prefix": "!ai"}))
+    assert tb.request_text(group_update("!ai hi"), ctx, "!ai hi") == "hi"
+    assert tb.request_text(group_update("/. hi"), ctx, "/. hi") is None
+
+
+async def test_group_chatter_is_never_answered(make_bot, make_cfg):
+    bot = make_bot()
+    fo = FakeOllama()
+    ctx = make_context(bot, make_cfg(), ollama=fo)
+    await tb.on_text(group_update("just talking"), ctx)
+    await _settle()
+    assert fo.calls == [] and bot.calls == []  # not even a typing action
+
+
+async def test_prefixed_group_request_is_answered_as_a_reply(make_bot, make_cfg):
+    bot = make_bot()
+    fo = FakeOllama(_answer_stream())
+    ctx = make_context(bot, make_cfg(), ollama=fo)
+    await tb.on_text(group_update("/. what is X", message_id=77), ctx)
+    await _settle()
+    assert fo.calls[0]["messages"][-1]["content"] == "what is X"  # prefix stripped
+    first = bot.calls_of("send")[0]
+    assert first["chat_id"] == GROUP and first["reply_parameters"].message_id == 77
+
+
+async def test_reply_to_the_bot_continues_the_group_conversation(make_bot, make_cfg):
+    bot = make_bot()
+    fo = FakeOllama(_answer_stream(), _answer_stream())
+    store = InMemoryStore()
+    ctx = make_context(bot, make_cfg(), ollama=fo, history=store)
+    await tb.on_text(group_update("/. first", message_id=1), ctx)
+    await _settle()
+    follow = group_update("second", message_id=2, reply_to_message=from_user(bot.id))
+    await tb.on_text(follow, ctx)
+    await _settle()
+    assert len(fo.calls) == 2
+    contents = [m["content"] for m in fo.calls[1]["messages"]]
+    assert "first" in contents and contents[-1] == "second"  # group memory carried over
+
+
+async def test_private_chat_answers_without_reply_threading(make_bot, make_cfg):
+    bot = make_bot()
+    ctx = make_context(bot, make_cfg(), ollama=FakeOllama(_answer_stream()))
+    await tb.on_text(make_update(text="hello", message_id=3), ctx)
+    await _settle()
+    assert "reply_parameters" not in bot.calls_of("send")[0]
+
+
+async def test_stranger_in_a_group_is_ignored_silently_whatever_the_policy(make_cfg):
+    for policy in ("reply_once", "reply_always"):
+        cfg = make_cfg(access={"on_denied": policy})
+
+        @tb.access_control(cfg)
+        async def handler(update, context):
+            raise AssertionError("a stranger must never reach the handler")
+
+        u = group_update("/. hi", user_id=STRANGER)
+        await handler(u, make_context(None, cfg))
+        assert u.effective_message.replies == []  # nothing posted into the group
+
+
+async def test_stranger_in_private_still_gets_the_denial(make_cfg):
+    cfg = make_cfg(access={"on_denied": "reply_once"})
+
+    @tb.access_control(cfg)
+    async def handler(update, context):
+        raise AssertionError
+
+    u = make_update(user_id=STRANGER, text="hi")
+    await handler(u, make_context(None, cfg))
+    assert u.effective_message.replies == [cfg.access.denial_message]
+
+
+async def test_unaddressed_group_photo_gets_no_note_and_no_answer(make_bot, make_cfg):
+    cfg = make_cfg(images={"mode": "reject_note"})
+    fo = FakeOllama()
+    ctx = make_context(make_bot(), cfg, ollama=fo)
+    u = group_update(caption="look at this", photo=[SimpleNamespace()])
+    await tb.on_photo(u, ctx)
+    await _settle()
+    assert u.effective_message.replies == [] and fo.calls == []
+
+
+async def test_prefixed_group_photo_notes_and_answers_the_caption(make_bot, make_cfg):
+    cfg = make_cfg(images={"mode": "reject_note"})
+    bot = make_bot()
+    fo = FakeOllama(_answer_stream())
+    ctx = make_context(bot, cfg, ollama=fo)
+    u = group_update(caption="/. what breed?", photo=[SimpleNamespace()], message_id=88)
+    await tb.on_photo(u, ctx)
+    await _settle()
+    assert u.effective_message.replies == [cfg.images.note]
+    assert fo.calls[0]["messages"][-1]["content"] == "what breed?"
+    assert bot.calls_of("send")[0]["reply_parameters"].message_id == 88
+
+
+async def test_help_explains_how_to_ask_in_a_group(make_cfg):
+    u = make_update(text="/help")
+    await tb.cmd_help(u, make_context(None, make_cfg()))
+    assert "/." in u.effective_message.replies[0]
+    off = make_update(text="/help")
+    await tb.cmd_help(off, make_context(None, make_cfg(groups={"enabled": False})))
+    assert "In groups" not in off.effective_message.replies[0]
+
+
+def test_startup_warns_when_privacy_mode_hides_the_prefix(make_cfg, caplog):
+    app = SimpleNamespace(bot=SimpleNamespace(can_read_all_group_messages=False))
+    with caplog.at_level("INFO", logger="abliteratedllmbot.telegram_bot"):
+        tb._log_groups(app, make_cfg())
+    assert any(r.levelname == "WARNING" and "privacy mode is ON" in r.getMessage()
+               for r in caplog.records)
+    caplog.clear()
+    app = SimpleNamespace(bot=SimpleNamespace(can_read_all_group_messages=True))
+    with caplog.at_level("INFO", logger="abliteratedllmbot.telegram_bot"):
+        tb._log_groups(app, make_cfg())
+    assert not any(r.levelname == "WARNING" for r in caplog.records)
+
+
+async def test_groups_disabled_silences_even_the_owners_commands(make_cfg):
+    cfg = make_cfg(groups={"enabled": False})
+    hit = {"n": 0}
+
+    @tb.access_control(cfg)
+    async def handler(update, context):
+        hit["n"] += 1
+
+    await handler(group_update("/reset"), make_context(None, cfg))
+    assert hit["n"] == 0
+    await handler(make_update(text="/reset"), make_context(None, cfg))
+    assert hit["n"] == 1  # private chat unaffected

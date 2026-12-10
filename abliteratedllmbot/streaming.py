@@ -54,12 +54,22 @@ class MessageEditor:
     ``_effective_interval`` is a LOCAL that grows ×1.5 on RetryAfter — never mutate Settings.
     """
 
-    def __init__(self, bot: "BotLike", chat_id: int, cfg: Settings, prefix: str = "") -> None:
+    def __init__(
+        self,
+        bot: "BotLike",
+        chat_id: int,
+        cfg: Settings,
+        prefix: str = "",
+        reply_to: Optional[int] = None,
+    ) -> None:
         self.bot = bot
         self.chat_id = chat_id
         self.cfg = cfg
         self.s = cfg.streaming
         self.prefix = prefix
+        # The message the FIRST send quotes (group requests, SPEC §11). Rollover
+        # continuations follow it directly, so only the opening message replies.
+        self.reply_to = reply_to
         self.message_ids: List[int] = []
 
         self._seg_index = 0          # which rollover segment is active (prefix on seg 0 only)
@@ -99,6 +109,19 @@ class MessageEditor:
     def _active_prefix(self) -> str:
         return self.prefix if self._seg_index == 0 else ""
 
+    def _reply_kwargs(self) -> dict:
+        """reply_parameters for the opening send only. allow_sending_without_reply: if
+        the request was deleted meanwhile, answer anyway rather than fail the send."""
+        if self.reply_to is None or self.message_ids:
+            return {}
+        from telegram import ReplyParameters  # lazy, like the error imports below
+
+        return {
+            "reply_parameters": ReplyParameters(
+                message_id=self.reply_to, allow_sending_without_reply=True
+            )
+        }
+
     def _should_flush(self) -> bool:
         if self._chars_since_edit >= self.s.batch_size:
             return True
@@ -135,7 +158,9 @@ class MessageEditor:
                     return  # never send whitespace-only (Telegram: 400 "Text must be non-empty")
                 try:
                     if self._cur_id is None:
-                        msg = await self.bot.send_message(chat_id=self.chat_id, text=text)
+                        msg = await self.bot.send_message(
+                            chat_id=self.chat_id, text=text, **self._reply_kwargs()
+                        )
                         self._cur_id = msg.message_id
                         self.message_ids.append(self._cur_id)
                     else:
@@ -181,10 +206,13 @@ class RenderDriver:
     content delta; on done/error finalizes and calls formatting.finalize. (SPEC §8)
     """
 
-    def __init__(self, bot: "BotLike", chat_id: int, cfg: Settings) -> None:
+    def __init__(
+        self, bot: "BotLike", chat_id: int, cfg: Settings, reply_to: Optional[int] = None
+    ) -> None:
         self.bot = bot
         self.chat_id = chat_id
         self.cfg = cfg
+        self.reply_to = reply_to     # the request the answer replies to (groups), else None
         self.answer_text = ""
         self.answer_message_ids: List[int] = []
         self.reasoning_text = ""     # accumulated <think> reasoning, collapsed at finalize
@@ -231,6 +259,11 @@ class RenderDriver:
     def _active_editor(self) -> Optional[MessageEditor]:
         return self.answer_editor
 
+    def _new_editor(self) -> MessageEditor:
+        # Exactly one editor opens a turn (answer, error note or empty note), so each
+        # gets the reply target and whichever opens first is the one that quotes it.
+        return MessageEditor(self.bot, self.chat_id, self.cfg, reply_to=self.reply_to)
+
     def _stop_heartbeat(self) -> None:
         if self._heartbeat_task is not None and not self._heartbeat_task.done():
             self._heartbeat_task.cancel()
@@ -275,7 +308,7 @@ class RenderDriver:
             if not text:
                 return  # still only whitespace — wait for the first real content
             self._saw_content = True
-            self.answer_editor = MessageEditor(self.bot, self.chat_id, self.cfg)
+            self.answer_editor = self._new_editor()
             await self._fire_first_content()
         self.answer_text += text
         if self.answer_editor is not None:
@@ -299,7 +332,7 @@ class RenderDriver:
             note = self.cfg.streaming.error_note.format(error=error)
             if self.answer_editor is None:
                 # error before any content: show the note as the answer message
-                self.answer_editor = MessageEditor(self.bot, self.chat_id, self.cfg)
+                self.answer_editor = self._new_editor()
                 await self.answer_editor.feed(note)
             else:
                 await self.answer_editor.feed("\n\n" + note)
@@ -309,7 +342,7 @@ class RenderDriver:
 
         if self.answer_editor is None:
             # completed with zero content -> empty-response note (plain, no finalize)
-            editor = MessageEditor(self.bot, self.chat_id, self.cfg)
+            editor = self._new_editor()
             await editor.feed(self.cfg.streaming.empty_response_text)
             await editor.finalize()
             self.answer_message_ids = editor.message_ids
@@ -321,7 +354,7 @@ class RenderDriver:
         # above it (SPEC §8, §10).
         await formatting.finalize(
             self.bot, self.cfg, self.chat_id, self.answer_text, self.answer_message_ids,
-            reasoning=self.reasoning_text,
+            reasoning=self.reasoning_text, reply_to=self.reply_to,
         )
 
     async def _on_cancel(self) -> None:

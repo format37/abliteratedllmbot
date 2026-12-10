@@ -36,3 +36,18 @@ def test_models_per_page_must_be_a_usable_page_size():
     for bad in (0, -1, 21):  # a page of zero renders no buttons; 21 is a wall of text
         with pytest.raises(ValidationError):
             Settings(commands={"models_per_page": bad})
+
+
+def test_groups_defaults_and_blank_prefix_is_rejected():
+    from pydantic import ValidationError
+
+    cfg = Settings()
+    assert cfg.groups.enabled is True and cfg.groups.prefix == "/."
+    assert Settings(groups={"prefix": "  !ai "}).groups.prefix == "!ai"  # trimmed
+    with pytest.raises(ValidationError):
+        Settings(groups={"prefix": "   "})  # would make every group message a request
+
+
+def test_example_config_documents_groups():
+    cfg = load_config("config.example.yaml")
+    assert cfg.groups.enabled is True and cfg.groups.prefix == "/."

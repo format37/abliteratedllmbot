@@ -10,7 +10,7 @@ import logging
 from typing import Callable, List, Optional, Tuple
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ChatAction
+from telegram.constants import ChatAction, ChatType
 from telegram.error import BadRequest, Conflict, TelegramError
 from telegram.ext import (
     Application,
@@ -38,11 +38,61 @@ from .streaming import RenderDriver
 logger = logging.getLogger(__name__)
 
 
+# --- group chats (SPEC §11) -------------------------------------------------
+
+_GROUP_TYPES = {ChatType.GROUP, ChatType.SUPERGROUP}
+
+
+def _in_group(update: Update) -> bool:
+    return getattr(update.effective_chat, "type", None) in _GROUP_TYPES
+
+
+def _replies_to_bot(message, bot) -> bool:
+    """True when the message is an explicit reply to one of this bot's messages. In a
+    forum topic every message carries the topic's opening service message as its
+    reply_to_message even when the user replied to nothing, so that one never counts."""
+    reply = getattr(message, "reply_to_message", None)
+    if reply is None or getattr(reply, "forum_topic_created", None) is not None:
+        return False
+    author = getattr(reply, "from_user", None)
+    return author is not None and author.id == bot.id
+
+
+def request_text(update: Update, context: ContextTypes.DEFAULT_TYPE, raw: str) -> Optional[str]:
+    """What the message asks the model, or None when it is not addressed to the bot.
+
+    Private chat: every message is a request; a leading ``groups.prefix`` is dropped,
+    so the group habit also works one-to-one. Group: only a message that starts with
+    the prefix (dropped) or that replies to one of the bot's own messages — everything
+    else is the group's own conversation and is never answered. (SPEC §11)"""
+    cfg: Settings = context.bot_data["cfg"]
+    prefix = cfg.groups.prefix
+    text = (raw or "").strip()
+    prefixed = text.startswith(prefix)
+    if prefixed:
+        text = text[len(prefix):].strip()
+    if not _in_group(update):
+        return text
+    if not cfg.groups.enabled:
+        return None
+    if prefixed or _replies_to_bot(update.effective_message, context.bot):
+        return text
+    return None
+
+
+def _reply_anchor(update: Update) -> Optional[int]:
+    """In a group the answer replies to its request, so it is clear whose question it
+    answers; one-to-one there is nothing to disambiguate."""
+    return update.effective_message.message_id if _in_group(update) else None
+
+
 # --- access control (SPEC §11) ---------------------------------------------
 
 def access_control(cfg: Settings) -> Callable:
     """Decorator: allow only cfg.telegram.allowed_user_ids; else apply
-    cfg.access.on_denied (reply_once | reply_always | ignore). (SPEC §11)"""
+    cfg.access.on_denied (reply_once | reply_always | ignore). In a group a refusal is
+    always silent, whatever the policy; with groups.enabled off, groups are ignored
+    outright — commands and buttons included. (SPEC §11)"""
     allowed = set(cfg.telegram.allowed_user_ids)
     policy = cfg.access.on_denied
 
@@ -50,6 +100,9 @@ def access_control(cfg: Settings) -> Callable:
         @functools.wraps(handler)
         async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
             user = update.effective_user
+            if not cfg.groups.enabled and _in_group(update):
+                await _answer_query(getattr(update, "callback_query", None))
+                return None
             if user and user.id in allowed:
                 return await handler(update, context)
 
@@ -58,7 +111,9 @@ def access_control(cfg: Settings) -> Callable:
             # under a silent policy the ack must stay silent too.
             query = getattr(update, "callback_query", None)
 
-            if policy == "ignore":
+            # A group is shared: other members talking (to each other, or to the bot)
+            # must never draw a "not authorized" message into everyone's chat.
+            if policy == "ignore" or _in_group(update):
                 await _answer_query(query)
                 return None
             notified: set = context.bot_data.setdefault("_denied_notified", set())
@@ -141,6 +196,7 @@ async def on_startup(app: Application) -> None:
     logger.info("Images: mode=%s (photos are %s)", cfg.images.mode,
                 "DROPPED, only the caption is sent" if cfg.images.mode == "reject_note"
                 else "sent to " + cfg.ollama.vision_model)
+    _log_groups(app, cfg)
 
     try:
         await client.startup()  # warm caps for model (+ vision_model); tolerant of vision
@@ -148,6 +204,31 @@ async def on_startup(app: Application) -> None:
     except BotError as exc:
         # Non-fatal: the server may be starting / cold. Per-request errors stay friendly.
         logger.warning("Ollama warmup failed (continuing): %s", exc)
+
+
+def _log_groups(app: Application, cfg: Settings) -> None:
+    """Say how groups are handled, and warn when Telegram will not deliver the prefix.
+
+    Under privacy mode (BotFather's default) a group bot receives only commands and
+    replies to its own messages. "/." is not a command to Telegram (a command name
+    needs letters), so prefixed requests would silently never arrive; replies still
+    would. getMe reports the mode as can_read_all_group_messages."""
+    if not cfg.groups.enabled:
+        logger.info("Groups: disabled (group messages are ignored)")
+        return
+    logger.info("Groups: answering messages that start with %r and replies to the bot",
+                cfg.groups.prefix)
+    try:
+        reads_all = app.bot.can_read_all_group_messages
+    except Exception:  # bot not initialised (tests) — nothing to report
+        return
+    if reads_all is False:
+        logger.warning(
+            "Groups: privacy mode is ON, so %r requests in groups will NOT reach the bot "
+            "(replies to its messages still do). BotFather -> /setprivacy -> Disable, then "
+            "remove and re-add the bot to the group; or make the bot a group admin.",
+            cfg.groups.prefix,
+        )
 
 
 async def on_shutdown(app: Application) -> None:
@@ -199,6 +280,7 @@ def _dispatch_generation(
     images: Optional[list] = None,
     model: Optional[str] = None,
     store_turn: bool = True,
+    reply_to: Optional[int] = None,
 ) -> None:
     """Cancel-and-supersede: atomically register a new per-chat task BEFORE the first
     await, then cancel any prior live task for this chat. (SPEC §8 — frozen policy)"""
@@ -209,6 +291,7 @@ def _dispatch_generation(
         _run_generation(
             update, context, chat_id,
             user_text=user_text, images=images, model=model, store_turn=store_turn,
+            reply_to=reply_to,
         )
     )
     old = registry.get(chat_id)
@@ -238,6 +321,7 @@ async def _run_generation(
     images: Optional[list],
     model: Optional[str],
     store_turn: bool,
+    reply_to: Optional[int] = None,
 ) -> None:
     cfg = _chat_cfg(context, chat_id)
     client: OllamaClient = context.bot_data["ollama"]
@@ -258,7 +342,7 @@ async def _run_generation(
         history = store.get(chat_id) if use_history else []
         messages = build_messages(cfg.system_prompt, history, user_text, cfg.memory)
 
-        driver = RenderDriver(bot, chat_id, cfg)
+        driver = RenderDriver(bot, chat_id, cfg, reply_to=reply_to)
         if typing is not None and cfg.typing.stop_after_first_token:
             driver.on_first_content = typing.stop
         # Expose the live driver so /interrupt can retarget its cancel note. Keyed
@@ -309,18 +393,21 @@ async def _reply_error(bot, chat_id: int, text: str) -> None:
 # --- handlers (SPEC §9, §11) -----------------------------------------------
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    text = (update.effective_message.text or "").strip()
-    if not text:
+    text = request_text(update, context, update.effective_message.text or "")
+    if not text:  # not addressed to us (group), or nothing left to ask
         return
-    _dispatch_generation(update, context, user_text=text)
+    _dispatch_generation(update, context, user_text=text, reply_to=_reply_anchor(update))
 
 
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """images.mode: reject_note | caption_only | vision_fallback. (SPEC §9)"""
     cfg: Settings = context.bot_data["cfg"]
     message = update.effective_message
-    caption = (message.caption or "").strip()
+    caption = request_text(update, context, message.caption or "")
+    if caption is None:
+        return  # a group photo not addressed to us: no note, no answer (SPEC §11)
     mode = cfg.images.mode
+    anchor = _reply_anchor(update)
 
     if mode == "reject_note":
         try:
@@ -328,12 +415,12 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         except TelegramError as exc:
             logger.debug("image note failed: %s", exc)
         if caption:
-            _dispatch_generation(update, context, user_text=caption)
+            _dispatch_generation(update, context, user_text=caption, reply_to=anchor)
         return
 
     if mode == "caption_only":
         if caption:
-            _dispatch_generation(update, context, user_text=caption)
+            _dispatch_generation(update, context, user_text=caption, reply_to=anchor)
         return
 
     # vision_fallback: route image+caption to the vision model; STATELESS (SPEC §9).
@@ -346,6 +433,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         images=[bytes(data)],
         model=cfg.ollama.vision_model,
         store_turn=False,
+        reply_to=anchor,
     )
 
 
@@ -390,6 +478,12 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "/status — which models Ollama has loaded",
             "/load — warm the model into memory",
             "/unload — free the model from memory",
+        ]
+    if cfg.groups.enabled:
+        lines += [
+            "",
+            f"In groups I answer only a message that starts with {cfg.groups.prefix} "
+            f"(e.g. {cfg.groups.prefix} what is X) or a reply to one of my messages.",
         ]
     await update.effective_message.reply_text("\n".join(lines))
 

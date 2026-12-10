@@ -12,7 +12,7 @@ A Telegram bot that fronts a **local, uncensored (abliterated) LLM served by Oll
 |---|---|---|
 | 1 | Telegram mode | **Polling** (`getUpdates`); no webhook |
 | 2 | Model | Local Ollama, configurable; default `qwen3.6-abliterated:35b-a3b` at `http://localhost:11434` |
-| 3 | Access | Only `allowed_user_ids` (default `[106129214]`); others get **reply‑once** denial |
+| 3 | Access | Only `allowed_user_ids` (default `[106129214]`); others get **reply‑once** denial (silent in groups, §11) |
 | 4 | Repo | Public git; **`.env` and `config.yaml` gitignored**; ship `*.example` templates |
 | 5 | Streaming | **Edit one message live**, throttled; roll over near the 4096 limit |
 | 6 | Memory | **Multi‑turn per chat**; `/reset` clears; configurable cap; oldest‑turn trimming |
@@ -21,7 +21,7 @@ A Telegram bot that fronts a **local, uncensored (abliterated) LLM served by Oll
 | 9 | Typing | `typing` chat action during the cold‑load / pre‑first‑token gap |
 | 10 | Formatting | pantherabot **rich** path: `sendRichMessage` → `.txt` → MarkdownV2 → plain |
 
-**Non‑goals for v1:** group chats, inline queries, tool calling, SQLite persistence, audio/voice. All are v1.1 candidates (see [PLAN.md](./PLAN.md) Milestone 6). *(`/model` switching was a v1 non‑goal; it shipped — see §11.)*
+**Non‑goals for v1:** inline queries, tool calling, SQLite persistence, audio/voice. All are v1.1 candidates (see [PLAN.md](./PLAN.md) Milestone 6). *(`/model` switching and group chats were v1 non‑goals; both shipped — see §11.)*
 
 ---
 
@@ -288,6 +288,15 @@ Default `finalize_mode: rich` with `rich_requires_base_url: false` is **safe eve
   - a **message typed while the user waits** would resolve to the *old* model and cold‑load the model we just evicted, right back beside the new one. Claiming early means that turn targets the model being warmed; Ollama queues it behind the load and answers it. (Note `unload` is Ollama's `expireRunner` — it waits for the refcount to reach zero and never aborts a running generation, so the eviction itself is safe.)
 - **Model names are qualified before they are compared** (`_qualify`). `/api/tags` and `/api/ps` always answer fully‑qualified, so a bare `ollama.model: gemma3` (legal — the server resolves it) would match nothing: no `✅` in the picker, the wrong opening page, and `old in resident` false ⇒ **the old model silently never unloaded**. A bare name is tagged `:latest` the way the server reports it; a `:` is only meaningful in the last path segment (`registry/name:tag`).
 
+### Group chats (`groups.enabled`, default true; `groups.prefix`, default `/.`)
+
+- **A group is not a conversation with the bot.** In a `group`/`supergroup` the bot answers **only** a message addressed to it: one that **starts with `groups.prefix`** (the prefix is stripped, `/.x` and `/. x` alike) or one that is an **explicit reply to one of the bot's own messages**. Everything else (the group's own chatter) is ignored: no generation, no typing action, no image note. `request_text()` is the single gate, shared by `on_text` and `on_photo` (a photo's caption follows the same rule). A forum topic's implicit `reply_to_message` (the topic's `forum_topic_created` service message) never counts as a reply to the bot.
+- **Who may ask is unchanged:** `telegram.allowed_user_ids`. But in a group a refusal is **always silent**, whatever `access.on_denied` says. The policy's notice exists for a private chat. In a shared chat it would post "not authorized" into everyone's conversation. This holds for commands and button presses too (a denied callback is still answered, silently).
+- **The answer replies to its request** (`reply_parameters`, `allow_sending_without_reply`), so it is clear whose question it answers, and a reply to it continues the thread. Only the opening message quotes the request. Rollover continuations follow it directly. Finalize's in‑place edits keep the reply; its fallbacks that send a *new* message (`sendRichMessage`, the `.txt` document) quote the request again. In a private chat nothing is threaded.
+- **State is per chat, as everywhere.** The group has its own memory, `/model`, `/prompt` and `/think`, separate from the owner's private chat. Cancel‑and‑supersede (§8) applies per group. Commands work in a group for allowed users. `groups.enabled: false` makes the access gate drop every group update, commands and buttons included.
+- **Private chat is unchanged**, except that a leading prefix is dropped, so the group habit does not leak "/." into the prompt.
+- **Telegram privacy mode must be off.** Under privacy mode (BotFather's default) a group bot receives only commands and replies to its own messages. `/.` is not a `bot_command` entity (a command name needs letters), so prefixed requests would never arrive, while replies would. getMe's `can_read_all_group_messages` reports the mode. At startup `_log_groups` logs the rule and **warns** when it is `false`. Fix: BotFather `/setprivacy` → Disable, then re‑add the bot to the group (the mode applies on join), or make the bot a group admin.
+
 ---
 
 ## 12. FROZEN CONTRACT — configuration
@@ -310,6 +319,7 @@ sanitize:   strip_special_tokens, extra_tokens[]
 images:     mode(reject_note|caption_only|vision_fallback), note
 typing:     enabled, refresh_interval, stop_after_first_token
 commands:   allow_model_switch, models_per_page, enable_stats, enable_model_admin
+groups:     enabled, prefix
 logging:    level
 ```
 

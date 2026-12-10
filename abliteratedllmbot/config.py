@@ -136,6 +136,23 @@ class CommandsConfig(BaseModel):
         return v
 
 
+class GroupsConfig(BaseModel):
+    """Groups/supergroups: the bot answers only messages addressed to it — ones that
+    start with ``prefix`` or reply to one of its own messages. (SPEC §11)"""
+    enabled: bool = True                     # false -> ignore groups entirely
+    prefix: str = "/."                       # "/. what is X" asks the bot in a group
+
+    @field_validator("prefix")
+    @classmethod
+    def _non_blank(cls, v: str) -> str:
+        # An empty prefix would make every group message a request: the opposite of
+        # what this section exists for. Turn groups off with `enabled` instead.
+        v = v.strip()
+        if not v:
+            raise ValueError("groups.prefix must not be blank")
+        return v
+
+
 class LoggingConfig(BaseModel):
     level: str = "INFO"
 
@@ -163,6 +180,7 @@ class Settings(BaseSettings):
     images: ImagesConfig = Field(default_factory=ImagesConfig)
     typing: TypingConfig = Field(default_factory=TypingConfig)
     commands: CommandsConfig = Field(default_factory=CommandsConfig)
+    groups: GroupsConfig = Field(default_factory=GroupsConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
 
     # Path to the yaml file, set by load_config(); consumed by the source below.

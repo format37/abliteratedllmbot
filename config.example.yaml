@@ -109,5 +109,14 @@ commands:
   enable_stats: true           # /stats
   enable_model_admin: true     # /status /load /unload — inspect & control Ollama model load
 
+groups:
+  # In a group the bot answers ONLY a message that starts with `prefix` ("/. what is X")
+  # or a reply to one of its own messages — and only from allowed_user_ids (strangers
+  # are ignored silently in groups). The answer replies to its request.
+  # Telegram privacy mode (BotFather default) hides "/." messages from the bot:
+  # BotFather -> /setprivacy -> Disable, then re-add the bot to the group (or make it admin).
+  enabled: true                # false -> ignore groups entirely
+  prefix: "/."
+
 logging:
   level: INFO

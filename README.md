@@ -21,6 +21,8 @@ rich Markdown (the [pantherabot](https://github.com/format37/pantherabot) way).
 - **Rich formatting** — `sendRichMessage` (32768 chars) via an optional local Bot
   API server, degrading to MarkdownV2 → `.txt` → plain.
 - **Images** — text-only models reply with a note (optional vision-model fallback).
+- **Group chats** — answers only when asked: a message starting with `/.`, or a
+  reply to one of the bot's messages; the answer replies to the request.
 - **Uncensored-model hardening** — strips leaked chat-template tokens
   (`<|im_start|>`, `<|endoftext|>`, …) that this class of GGUF emits.
 
@@ -162,7 +164,32 @@ so a disabled command would still sit in the menu and silently do nothing.
 
 The menu is global to the bot, but access is not: a user outside
 `telegram.allowed_user_ids` sees the commands and gets `⛔ You are not authorized`
-for every one of them.
+for every one of them (in private chat; in a group they are ignored silently).
+
+## Group chats
+
+Add the bot to a group and it stays quiet. It answers only:
+
+- a message that **starts with `/.`**: `/. what is a monad?` (the prefix is
+  stripped before the model sees it), or
+- a **reply to one of its own messages**, which continues the conversation.
+
+Everything else in the group is ignored, and only `telegram.allowed_user_ids` can
+ask. Other members get no reply and no "not authorized" notice. Each answer
+replies to the message that asked for it. The group has its own memory, separate
+from your private chat. Commands such as `/reset` and `/interrupt` work there too,
+for allowed users. In private chat nothing changes: every message is answered, and
+a leading `/.` is simply dropped.
+
+**Turn off privacy mode first.** By default Telegram hides most group messages
+from bots. A bot in privacy mode receives commands and replies to its messages, but
+not `/.` (a command name needs letters, so `/.` is not a command to Telegram).
+Send [@BotFather](https://t.me/BotFather) `/setprivacy`, pick the bot, choose
+**Disable**, then **remove the bot from the group and add it back**, because the
+change only applies when it joins. Making the bot a group admin works too. If
+privacy mode is still on, the bot logs a warning at startup.
+
+Settings live under `groups:` (`enabled`, `prefix`) in `config.yaml`.
 
 ## Configuration
 

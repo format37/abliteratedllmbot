@@ -30,6 +30,8 @@ class FakeBot:
     telegram error to script RetryAfter / BadRequest scenarios. ``messages`` holds the
     current visible text per live message id; ``calls`` is the ordered call log."""
 
+    id = 4242  # the bot's own user id: a reply to a message from it is addressed to it
+
     def __init__(
         self,
         on_send: Optional[Callable[[int, dict], None]] = None,
