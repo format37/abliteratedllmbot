@@ -31,8 +31,9 @@ ollama:
     temperature: 0.7
     top_p: 0.9
     top_k: 40
-    num_ctx: 8192              # model max is 262144; capped for latency/VRAM
-    num_predict: 2048          # caps TOTAL output (reasoning + answer)
+    num_ctx: 32768             # model max is 262144; capped for VRAM. 32768 = Ollama's own
+                               # default on a 24 GB GPU, so `ollama run` shares the runner.
+    num_predict: 8192          # caps TOTAL output (reasoning + answer)
     seed: null
   # Sampler stop sequences — also defends against chat-template token leakage.
   stop: ["<|im_start|>", "<|im_end|>", "<|endoftext|>"]
@@ -51,7 +52,7 @@ reasoning:
 memory:
   enabled: true
   max_turns: 20                # keep at most N user/assistant turns
-  max_tokens: 6144             # MUST leave room for the answer: num_ctx(8192) - num_predict(2048).
+  max_tokens: 24576            # MUST leave room for the answer: num_ctx(32768) - num_predict(8192).
                                # Equal to num_ctx would let the prompt fill the whole window,
                                # and Ollama would silently evict context mid-generation.
   chars_per_token: 2.5         # Cyrillic-aware estimate (lower than the naive 4)

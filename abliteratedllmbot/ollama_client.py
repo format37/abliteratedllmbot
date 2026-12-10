@@ -162,11 +162,18 @@ class OllamaClient:
     async def load(self, model: Optional[str] = None) -> None:
         """Warm a model into memory: an empty generate carrying ``keep_alive`` (no
         tokens produced; server responds done_reason='load'). Cold-loads the 35B in
-        ~156s. Raises the typed transport errors on failure."""
+        ~156s. Raises the typed transport errors on failure.
+
+        Carries ``num_ctx`` too: without it Ollama loads at its own default context,
+        and the first chat (which does send ``num_ctx``) reloads the model from
+        scratch whenever the two differ, throwing the warm-up away."""
         model = model or self._ollama.model
         try:
             await self._client.generate(
-                model=model, prompt="", keep_alive=self._ollama.keep_alive
+                model=model,
+                prompt="",
+                keep_alive=self._ollama.keep_alive,
+                options={"num_ctx": self._ollama.options.num_ctx},
             )
         except _TRANSPORT_ERRORS as exc:
             raise self._as_pre_stream_error(exc, model) from exc

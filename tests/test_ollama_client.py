@@ -193,6 +193,8 @@ async def test_load_sends_empty_generate_with_keep_alive(make_client):
     call = fake.generate_calls[0]
     assert call["prompt"] == "" and call["keep_alive"] == client._ollama.keep_alive
     assert call["model"] == ABLITERATED
+    # Warm at the chat's context size, or the first chat reloads the model.
+    assert call["options"] == {"num_ctx": client._ollama.options.num_ctx}
 
 
 async def test_unload_sends_keep_alive_zero(make_client):
@@ -351,7 +353,7 @@ async def test_options_and_stop_forwarded(make_client):
     )
     await _collect(client, messages=[{"role": "user", "content": "x"}])
     kw = fake.chat_calls[0]
-    assert kw["options"]["num_ctx"] == 8192 and kw["options"]["num_predict"] == 2048
+    assert kw["options"]["num_ctx"] == 32768 and kw["options"]["num_predict"] == 8192
     assert kw["options"]["stop"] == ["<|im_start|>", "<|im_end|>", "<|endoftext|>"]
     assert kw["options"].get("seed") is None or "seed" not in kw["options"]  # None dropped
     assert kw["keep_alive"] == "30m"

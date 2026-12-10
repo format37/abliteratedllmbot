@@ -39,8 +39,11 @@ class OllamaOptions(BaseModel):
     temperature: float = 0.7
     top_p: float = 0.9
     top_k: int = 40
-    num_ctx: int = 8192                      # model max 262144; capped for latency/VRAM
-    num_predict: int = 2048                  # caps TOTAL output (reasoning + answer)
+    # Far under the model max (qwen3.6 262144, Qwen4 1048576), for VRAM. 32768 is also
+    # Ollama's own default on a 24 GB GPU, so `ollama run` in a terminal shares the
+    # bot's runner instead of reloading the model at another size.
+    num_ctx: int = 32768
+    num_predict: int = 8192                  # caps TOTAL output (reasoning + answer)
     seed: Optional[int] = None
 
 
@@ -65,9 +68,9 @@ class MemoryConfig(BaseModel):
     enabled: bool = True
     max_turns: int = 20
     # Prompt budget. MUST leave room for the answer inside num_ctx: the window holds
-    # prompt + output, so max_tokens ~= num_ctx - num_predict (8192 - 2048). Setting it
+    # prompt + output, so max_tokens ~= num_ctx - num_predict (32768 - 8192). Setting it
     # to num_ctx lets the prompt fill the window and Ollama evicts context mid-answer.
-    max_tokens: int = 6144
+    max_tokens: int = 24576
     chars_per_token: float = 2.5             # Cyrillic-aware (lower than naive 4)
     persist: bool = False
     db_path: str = "data/history.db"
